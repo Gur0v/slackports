@@ -1,0 +1,18 @@
+pkgname=protonplus
+version=0.5.21
+revision=1
+arch=x86_64
+homepage="https://github.com/Vysp3r/ProtonPlus"
+short_desc="A modern compatibility tools manager"
+license="GPL-3.0-or-later"
+distfiles="${homepage}/archive/refs/tags/v${version}.tar.gz"
+checksum="sha256:0ade36d494034c7112b9ff5379eade94798dcdcb56847bb8c988a595bc408b26"
+
+depends="gtk4 json-glib libadwaita libarchive libgee libsoup3"
+makedepends="meson vala"
+
+inherit meson
+
+do_check() {
+    meson test -C build --no-rebuild --print-errorlogs
+}

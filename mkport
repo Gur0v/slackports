@@ -1,0 +1,226 @@
+#!/bin/bash
+set -euo pipefail
+
+SLACKPORTS=$(dirname "$(realpath "$0")")
+SRCPKGS="${SLACKPORTS}/srcpkgs"
+MASTERDIR="${SLACKPORTS}/masterdir"
+PKGDIR="${SLACKPORTS}/packages"
+
+die() {
+    echo ""
+    echo ">> Aborted: ${pkgfull:-${pkgname:-unknown}}"
+    exit 1
+}
+
+load_template() {
+    local pkg=$1
+    local tmpl="${SRCPKGS}/${pkg}/template"
+    [[ -f "$tmpl" ]] || { echo ">> Error: no template for '${pkg}'"; exit 1; }
+
+    inherit() {
+        local eclass="${SLACKPORTS}/common/eclasses/${1}.eclass"
+        [[ -f "$eclass" ]] || { echo ">> Error: eclass '${1}' not found"; exit 1; }
+        source "$eclass"
+    }
+
+    source "$tmpl"
+
+    local v
+    for v in pkgname version revision arch short_desc license distfiles checksum; do
+        [[ -n "${!v:-}" ]] || { echo ">> Error: template missing '${v}'"; exit 1; }
+    done
+
+    STARTDIR="${SRCPKGS}/${pkg}"
+    SRCDIR="${MASTERDIR}/build/${pkgname}/${pkgname}-${version}"
+    DESTDIR="${MASTERDIR}/destdir/${pkgname}"
+    pkgfull="${pkgname}-${version}-${arch}-${revision}"
+    makejobs="-j$(nproc)"
+}
+
+cmd_fetch() {
+    echo ">> Fetching sources..."
+    mkdir -p "${MASTERDIR}/sources"
+    # ponytail: word-splits distfiles on spaces; ceiling: no filenames with spaces, no ::rename syntax
+    local url fname dest
+    for url in $distfiles; do
+        fname="${url##*/}"
+        dest="${MASTERDIR}/sources/${fname}"
+        if [[ -f "$dest" ]]; then
+            echo "   -> ${fname} ... cached"
+        else
+            echo "   -> ${fname} ..."
+            curl -fL# -o "$dest" "$url" || { echo "   -> ${fname} ... FAILED"; die; }
+            echo "   -> ${fname} ... OK"
+        fi
+    done
+
+    echo ">> Verifying checksums..."
+    # ponytail: one checksum for one distfile; ceiling: multi-distfile needs parallel checksum array
+    local algo="${checksum%%:*}" expected="${checksum##*:}" got
+    for url in $distfiles; do
+        fname="${url##*/}"
+        dest="${MASTERDIR}/sources/${fname}"
+        got=$("${algo}sum" "$dest" | awk '{print $1}')
+        if [[ "$got" == "$expected" ]]; then
+            echo "   -> ${fname} ... OK"
+        else
+            echo "   -> ${fname} ... FAILED"
+            echo "      expected: ${expected}"
+            echo "      got:      ${got}"
+            rm -f "$dest"
+            die
+        fi
+    done
+}
+
+cmd_extract() {
+    echo ">> Extracting sources..."
+    mkdir -p "${SRCDIR}"
+    local url fname
+    for url in $distfiles; do
+        fname="${url##*/}"
+        tar -xf "${MASTERDIR}/sources/${fname}" -C "${SRCDIR}" --strip-components=1
+    done
+}
+
+cmd_patch() {
+    local patchdir="${STARTDIR}/files"
+    [[ -d "$patchdir" ]] || return 0
+    local patches=("${patchdir}"/*.patch)
+    [[ -e "${patches[0]}" ]] || return 0
+    echo ">> Applying patches..."
+    local p
+    for p in "${patches[@]}"; do
+        echo "   -> ${p##*/}"
+        patch -p1 -d "${SRCDIR}" < "$p" || die
+    done
+}
+
+cmd_configure() {
+    echo ">> Running do_configure()..."
+    cd "${SRCDIR}" || die
+    do_configure || die
+}
+
+cmd_build() {
+    echo ">> Running do_build()..."
+    cd "${SRCDIR}" || die
+    do_build || die
+}
+
+cmd_check() {
+    declare -f do_check > /dev/null || return 0
+    echo ">> Running do_check()..."
+    cd "${SRCDIR}" || die
+    do_check || die
+}
+
+cmd_install() {
+    echo ">> Running do_install()..."
+    mkdir -p "${DESTDIR}"
+    cd "${SRCDIR}" || die
+    do_install || die
+}
+
+gen_slack_desc() {
+    mkdir -p "${DESTDIR}/install"
+    local override="${STARTDIR}/files/slack-desc"
+    if [[ -f "$override" ]]; then
+        cp "$override" "${DESTDIR}/install/slack-desc"
+        return
+    fi
+    echo ">> Generating slack-desc..."
+    local n="$pkgname"
+    printf '%s\n' \
+        "${n}: ${n} (${short_desc})" \
+        "${n}:" "${n}:" "${n}:" "${n}:" \
+        "${n}:" "${n}:" "${n}:" "${n}:" \
+        "${n}:" "${n}:" \
+        > "${DESTDIR}/install/slack-desc"
+}
+
+gen_doinst() {
+    mkdir -p "${DESTDIR}/install"
+    local override="${STARTDIR}/files/doinst.sh"
+    if [[ -f "$override" ]]; then
+        cp "$override" "${DESTDIR}/install/doinst.sh"
+        return
+    fi
+    local out="${DESTDIR}/install/doinst.sh"
+    : > "$out"
+
+    if find "${DESTDIR}" -name "*.so" -o -name "*.so.*" 2>/dev/null | grep -q .; then
+        echo 'if [ -x /sbin/ldconfig ]; then /sbin/ldconfig; fi' >> "$out"
+    fi
+
+    if [[ -d "${DESTDIR}/usr/share/icons" ]]; then
+        find "${DESTDIR}/usr/share/icons" -maxdepth 1 -mindepth 1 -type d | while read -r dir; do
+            echo "if [ -x /usr/bin/gtk-update-icon-cache ]; then /usr/bin/gtk-update-icon-cache -f -t \"${dir#"${DESTDIR}"}\"; fi" >> "$out"
+        done
+    fi
+
+    if [[ -d "${DESTDIR}/usr/share/applications" ]]; then
+        echo 'if [ -x /usr/bin/update-desktop-database ]; then /usr/bin/update-desktop-database -q /usr/share/applications; fi' >> "$out"
+    fi
+
+    [[ -s "$out" ]] || rm -f "$out"
+}
+
+cmd_pkg() {
+    echo ">> Making package: ${pkgfull}"
+    echo ""
+    cmd_fetch
+    cmd_extract
+    cmd_patch
+    cmd_configure
+    cmd_build
+    cmd_check
+    cmd_install
+    gen_slack_desc
+    gen_doinst
+    echo ">> Running makepkg..."
+    mkdir -p "${PKGDIR}"
+    cd "${DESTDIR}"
+    /sbin/makepkg -l y -c n "${PKGDIR}/${pkgfull}.txz" || die
+    local size
+    size=$(du -sh "${PKGDIR}/${pkgfull}.txz" | cut -f1)
+    echo ""
+    echo ">> Done: packages/${pkgfull}.txz [${size}]"
+}
+
+cmd_clean() {
+    rm -rf "${MASTERDIR}/build/${pkgname}" "${MASTERDIR}/destdir/${pkgname}"
+    echo ">> Cleaned: ${pkgname}"
+}
+
+# ── dispatch ──────────────────────────────────────────────────────────────────
+
+cmd=${1:-}
+pkg=${2:-}
+
+if [[ "$cmd" == "zap" ]]; then
+    rm -rf "${MASTERDIR}"
+    echo ">> Zapped masterdir"
+    exit 0
+fi
+
+[[ -n "$cmd" ]] || { echo "usage: mkport <command> <pkgname>"; exit 1; }
+[[ -n "$pkg" ]] || { echo "usage: mkport ${cmd} <pkgname>"; exit 1; }
+
+load_template "$pkg"
+
+case "$cmd" in
+    fetch)            cmd_fetch ;;
+    extract)          cmd_extract ;;
+    patch)            cmd_patch ;;
+    configure)        cmd_configure ;;
+    build)            cmd_build ;;
+    check)            cmd_check ;;
+    install)          cmd_install ;;
+    pkg)              cmd_pkg ;;
+    clean)            cmd_clean ;;
+    show)             echo "${pkgfull}: ${short_desc}" ;;
+    show-deps)        echo "${depends:-none}" ;;
+    show-makedepends) echo "${makedepends:-none}" ;;
+    *) echo ">> Unknown command: ${cmd}"; exit 1 ;;
+esac
