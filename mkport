@@ -30,6 +30,11 @@ load_template() {
         [[ -n "${!v:-}" ]] || { echo ">> Error: template missing '${v}'"; exit 1; }
     done
 
+    if [[ "$cmd" == "new-template" ]]; then
+	cmd_new_template
+	exit 0
+    fi
+
     STARTDIR="${SRCPKGS}/${pkg}"
     SRCDIR="${MASTERDIR}/build/${pkgname}/${pkgname}-${version}"
     DESTDIR="${MASTERDIR}/destdir/${pkgname}"
@@ -193,6 +198,85 @@ cmd_clean() {
     echo ">> Cleaned: ${pkgname}"
 }
 
+cmd_show_files() {
+    [[ -d "${DESTDIR}" ]] || { echo ">> Not installed yet. Run: mkport install ${pkgname}"; exit 1; }
+    find "${DESTDIR}" -not -type d | sed "s|${DESTDIR}||"
+}
+
+cmd_lint() {
+    echo ">> Linting: ${pkgname}"
+    local errors=0
+
+    [[ "$checksum" =~ ^sha256:[a-f0-9]{64}$ ]] \
+        || { echo "   -> checksum: invalid format (want sha256:<64 hex chars>)"; ((errors++)); }
+    [[ "$version" =~ ^[0-9] ]] \
+        || { echo "   -> version: must start with a digit"; ((errors++)); }
+    [[ "$homepage" =~ ^https?:// ]] \
+        || { echo "   -> homepage: must be a URL"; ((errors++)); }
+    # ponytail: HEAD request only — catches 404s, not all redirect chains
+    local url
+    for url in $distfiles; do
+        curl -fsIL "$url" -o /dev/null \
+            || { echo "   -> distfiles: unreachable: ${url}"; ((errors++)); }
+    done
+
+    [[ $errors -eq 0 ]] && echo ">> OK" || { echo ">> ${errors} error(s)"; exit 1; }
+}
+
+cmd_update_check() {
+    # ponytail: GitHub only — non-GitHub needs update_check_url + update_check_regex in template
+    if [[ "$homepage" =~ github\.com/([^/]+/[^/]+) ]]; then
+        local repo="${BASH_REMATCH[1]}"
+        local latest
+        latest=$(curl -fsL "https://api.github.com/repos/${repo}/releases/latest" \
+            | grep '"tag_name"' | sed 's/.*"tag_name": *"\([^"]*\)".*/\1/' | sed 's/^v//')
+        [[ -n "$latest" ]] || { echo ">> update-check: could not fetch latest version"; exit 1; }
+        if [[ "$latest" == "$version" ]]; then
+            echo ">> ${pkgname}: up to date (${version})"
+        else
+            echo ">> ${pkgname}: ${version} -> ${latest}"
+        fi
+    elif declare -f update_check &>/dev/null; then
+        update_check
+    else
+        echo ">> update-check: no strategy for ${pkgname} (not GitHub, no update_check() in template)"
+        exit 1
+    fi
+}
+
+cmd_new_template() {
+    local dir="${SRCPKGS}/${pkg}"
+    [[ -d "$dir" ]] && { echo ">> ${pkg} already exists"; exit 1; }
+    mkdir -p "${dir}/files"
+    cat > "${dir}/template" <<EOF
+pkgname=${pkg}
+version=
+revision=1
+arch=x86_64
+homepage=""
+short_desc=""
+license=""
+distfiles=""
+checksum="sha256:"
+
+depends=""
+makedepends=""
+
+do_configure() {
+    ./configure --prefix=/usr
+}
+
+do_build() {
+    make \${makejobs}
+}
+
+do_install() {
+    make DESTDIR="\${DESTDIR}" install
+}
+EOF
+    echo ">> Created: srcpkgs/${pkg}/template"
+}
+
 # ── dispatch ──────────────────────────────────────────────────────────────────
 
 cmd=${1:-}
@@ -222,5 +306,8 @@ case "$cmd" in
     show)             echo "${pkgfull}: ${short_desc}" ;;
     show-deps)        echo "${depends:-none}" ;;
     show-makedepends) echo "${makedepends:-none}" ;;
+    show-files)       cmd_show_files ;;
+    lint)             cmd_lint ;;
+    update-check)     cmd_update_check ;;
     *) echo ">> Unknown command: ${cmd}"; exit 1 ;;
 esac
