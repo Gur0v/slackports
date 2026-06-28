@@ -1,6 +1,6 @@
 # slackports
 
-A ports-style build system for Slackware Linux. Clone it, build packages, get `.txz` files.
+An experimental ports-style build system for Slackware Linux. Clone it, build packages, get `.txz` files.
 
 ## Usage
 
@@ -24,6 +24,10 @@ A ports-style build system for Slackware Linux. Clone it, build packages, get `.
 ./mkport show <pkgname>         # print package summary
 ./mkport show-deps <pkgname>    # print runtime depends
 ./mkport show-makedepends <pkgname>
+./mkport show-files <pkgname>   # list files in DESTDIR
+./mkport lint <pkgname>         # validate template
+./mkport update-check <pkgname> # check upstream for newer version
+./mkport new-template <pkgname> # scaffold a blank template
 ```
 
 ## Adding a Package
